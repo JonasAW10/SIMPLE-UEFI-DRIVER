@@ -3,7 +3,7 @@
 
 static BOOLEAN g_WP;
 
-void DisableWriteProtect(void)
+VOID DisableWriteProtect(VOID)
 {
     UINT64 Cr0 = AsmReadCr0();
     g_WP = (Cr0 & BIT16) != 0;
@@ -11,13 +11,13 @@ void DisableWriteProtect(void)
         AsmWriteCr0(Cr0 & ~BIT16);
 }
 
-void RestoreWriteProtect(void)
+VOID RestoreWriteProtect(VOID)
 {
     if (g_WP)
         AsmWriteCr0(AsmReadCr0() | BIT16);
 }
 
-void remove_hook(void* target, UINT8 backup[12])
+VOID remove_hook(VOID* target, UINT8 backup[12])
 {
     DisableWriteProtect();
     UINT8* dst = (UINT8*)target;
@@ -26,14 +26,14 @@ void remove_hook(void* target, UINT8 backup[12])
     RestoreWriteProtect();
 }
 
-void hook_jmp64_indirect(void* target, void* hook, UINT8 backup[12])
+VOID hook_jmp64_indirect(VOID* target, VOID* hook, UINT8 backup[12])
 {
     DisableWriteProtect();
-    UINT8* src = target;
+    UINT8* src = (UINT8*)target;
     UINT8 code[12] = {
-        0x48, 0xb8,
+        0x48, 0xB8,
         0, 0, 0, 0, 0, 0, 0, 0,
-        0xff, 0xe0
+        0xFF, 0xE0
     };
     UINT64 addr = (UINT64)hook;
 
