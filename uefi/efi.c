@@ -27,7 +27,7 @@ HookedGetVariable (
 }
 
 static VOID EFIAPI
-VirtualAddressChangeEvent (
+VirtualAddressMapChangeEvent (
     IN EFI_EVENT  Event,
     IN VOID       *Context
     )
@@ -54,7 +54,7 @@ DriverEntry (
     gBS->CreateEventEx(
         EVT_NOTIFY_SIGNAL,
         TPL_NOTIFY,
-        VirtualAddressChangeEvent,
+        VirtualAddressMapChangeEvent,
         NULL,
         &gEfiEventVirtualAddressChangeGuid,
         &gVamEvent);
