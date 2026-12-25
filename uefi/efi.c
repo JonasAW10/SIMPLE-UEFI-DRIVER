@@ -41,7 +41,7 @@ VirtualAddressMapChangeEvent (
 }
 
 EFI_STATUS EFIAPI
-DriverEntry (
+RuntimeDriverEntry (
     IN EFI_HANDLE        ImageHandle,
     IN EFI_SYSTEM_TABLE  *SystemTable
     )
