@@ -7,11 +7,6 @@
 #define CMD_MAGIC   0x12345678
 #define MAX_ARGS    8
 
-#define EFI_VARIABLE_NON_VOLATILE                 0x00000001
-#define EFI_VARIABLE_BOOTSERVICE_ACCESS           0x00000002
-#define EFI_VARIABLE_RUNTIME_ACCESS               0x00000004
-#define ATTRIBUTES (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
-
 typedef struct {
     unsigned int    Magic;
     wchar_t         FunctionName[64];
