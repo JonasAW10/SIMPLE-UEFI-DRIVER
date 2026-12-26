@@ -3,24 +3,14 @@
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/BaseLib.h>
-#include <Library/BaseMemoryLib.h>
 #include <Guid/EventGroup.h>
-#include "hooks.h"
 
 #define CMD_MAGIC   0x12345678
 #define MAX_ARGS    8
 
 typedef UINT64 (EFIAPI *GENERIC_FN)();
+typedef VOID * (EFIAPI *MM_GET_SYSTEM_ROUTINE_ADDRESS)(IN VOID *Name);
 
-//
-// Shared struct — lives in usermode page-aligned allocation
-//
-//   FunctionName : null-terminated CHAR16, name to resolve from ntoskrnl
-//   ArgCount     : number of parameters (0..8)
-//   Args[0..7]   : parameters passed to the function
-//   ReturnValue  : result written back by driver
-//   Status       : 0 = pending, 1 = success, 2 = resolve failed
-//
 typedef struct {
     UINT32   Magic;
     CHAR16   FunctionName[64];
@@ -30,12 +20,8 @@ typedef struct {
     UINT32   Status;
 } CALL_COMMAND;
 
-typedef VOID * (EFIAPI *MM_GET_SYSTEM_ROUTINE_ADDRESS)(IN VOID *Name);
-
-static EFI_GET_VARIABLE            gOrigGetVariable;
-static VOID                       *gHookFn;
-static UINT8                       gBackup[12];
-static EFI_EVENT                   gVamEvent;
+static EFI_GET_VARIABLE              gOrigGetVariable;
+static EFI_EVENT                     gVamEvent;
 static MM_GET_SYSTEM_ROUTINE_ADDRESS gMmGetSystemRoutineAddress;
 
 static UINT64
@@ -71,11 +57,8 @@ HookedGetVariable (
 
         if (Cmd->Magic == CMD_MAGIC && Cmd->Status == 0)
         {
-            // First call: client must send MmGetSystemRoutineAddress
             if (gMmGetSystemRoutineAddress == NULL)
             {
-                // ArgCount == 0 and FunctionName == "init" means
-                // Args[0] holds MmGetSystemRoutineAddress pointer
                 if (Cmd->ArgCount == 0 && Cmd->FunctionName[0] == L'!')
                 {
                     gMmGetSystemRoutineAddress =
@@ -87,15 +70,13 @@ HookedGetVariable (
                 return EFI_SUCCESS;
             }
 
-            // Resolve the function
             VOID *Addr = gMmGetSystemRoutineAddress(Cmd->FunctionName);
             if (Addr == NULL)
             {
-                Cmd->Status = 2;  // resolve failed
+                Cmd->Status = 2;
                 return EFI_SUCCESS;
             }
 
-            // Call it
             if (Cmd->ArgCount > MAX_ARGS)
                 Cmd->ArgCount = MAX_ARGS;
 
@@ -103,15 +84,12 @@ HookedGetVariable (
                                    (GENERIC_FN)Addr,
                                    Cmd->ArgCount,
                                    Cmd->Args);
-            Cmd->Status = 1;  // success
+            Cmd->Status = 1;
             return EFI_SUCCESS;
         }
     }
 
-    remove_hook ((VOID *)gOrigGetVariable, gBackup);
-    EFI_STATUS Status = gOrigGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
-    hook_jmp64_indirect ((VOID *)gOrigGetVariable, gHookFn, gBackup);
-    return Status;
+    return gOrigGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
 }
 
 static VOID EFIAPI
@@ -120,12 +98,7 @@ VirtualAddressMapChangeEvent (
     IN VOID       *Context
     )
 {
-    remove_hook ((VOID *)gOrigGetVariable, gBackup);
-
     gRT->ConvertPointer (0, (VOID **)&gOrigGetVariable);
-    gRT->ConvertPointer (0, &gHookFn);
-
-    hook_jmp64_indirect ((VOID *)gOrigGetVariable, gHookFn, gBackup);
 }
 
 EFI_STATUS EFIAPI
@@ -134,10 +107,8 @@ RuntimeDriverEntry (
     IN EFI_SYSTEM_TABLE  *SystemTable
     )
 {
-    gOrigGetVariable = gRT->GetVariable;
-    gHookFn          = (VOID *)HookedGetVariable;
-
-    hook_jmp64_indirect ((VOID *)gOrigGetVariable, gHookFn, gBackup);
+    gOrigGetVariable    = gRT->GetVariable;
+    gRT->GetVariable    = HookedGetVariable;
 
     gBS->CreateEventEx (
         EVT_NOTIFY_SIGNAL,
