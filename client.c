@@ -19,7 +19,7 @@ typedef struct {
 #define SystemModuleInformation 11
 
 typedef struct {
-    HANDLE  Section;
+    ULONG   Section;
     PVOID   MappedBase;
     PVOID   ImageBase;
     ULONG   ImageSize;
@@ -28,7 +28,7 @@ typedef struct {
     USHORT  InitOrderIndex;
     USHORT  LoadCount;
     USHORT  OffsetToFileName;
-    UCHAR   FullPathName[256];
+    CHAR    FullPathName[256];
 } MODULE_INFO;
 
 typedef struct {
@@ -69,8 +69,10 @@ static ULONG_PTR GetNtoskrnlBase(void)
         return 0;
     }
 
-    printf("[*] NumberOfModules: %lu\n", list->NumberOfModules);
-    printf("[*] First module: %s @ %p\n", list->Modules[0].FullPathName, list->Modules[0].ImageBase);
+    printf("[*] Modules: %lu, first: %s @ %p\n",
+        list->NumberOfModules,
+        list->Modules[0].FullPathName,
+        list->Modules[0].ImageBase);
 
     ULONG_PTR base = (ULONG_PTR)list->Modules[0].ImageBase;
     free(list);
