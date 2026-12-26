@@ -4,8 +4,8 @@
 
 #pragma comment(lib, "ntdll.lib")
 
-#define CMD_MAGIC       0x12345678
-#define CMD_GET_ROUTINE 1
+#define CMD_MAGIC   0x12345678
+#define MAX_ARGS    8
 
 #define EFI_VARIABLE_NON_VOLATILE                 0x00000001
 #define EFI_VARIABLE_BOOTSERVICE_ACCESS           0x00000002
@@ -13,16 +13,17 @@
 #define ATTRIBUTES (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
 
 typedef struct {
-    unsigned int   Magic;
-    unsigned int   Command;
-    unsigned long long Data[4];
-} COMMAND;
-
-/* ntoskrnl module info */
+    unsigned int    Magic;
+    wchar_t         FunctionName[64];
+    unsigned int    ArgCount;
+    unsigned long long Args[MAX_ARGS];
+    unsigned long long ReturnValue;
+    unsigned int    Status;   // 0=pending, 1=success, 2=failed
+} CALL_COMMAND;
 
 #define SystemModuleInformation 11
 
-typedef struct _RTL_PROCESS_MODULE_INFORMATION {
+typedef struct {
     HANDLE  Section;
     PVOID   MappedBase;
     PVOID   ImageBase;
@@ -33,90 +34,140 @@ typedef struct _RTL_PROCESS_MODULE_INFORMATION {
     USHORT  LoadCount;
     USHORT  OffsetToFileName;
     UCHAR   FullPathName[256];
-} RTL_PROCESS_MODULE_INFORMATION;
+} MODULE_INFO;
 
-typedef struct _RTL_PROCESS_MODULES {
-    ULONG NumberOfModules;
-    RTL_PROCESS_MODULE_INFORMATION Modules[1];
-} RTL_PROCESS_MODULES;
+typedef struct {
+    ULONG       NumberOfModules;
+    MODULE_INFO Modules[1];
+} MODULE_LIST;
 
 extern NTSTATUS NTAPI RtlAdjustPrivilege(ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
 extern NTSTATUS NTAPI NtSetSystemEnvironmentValueEx(PUNICODE_STRING, LPGUID, PVOID, ULONG, ULONG);
 extern NTSTATUS NTAPI NtQuerySystemInformation(ULONG, PVOID, ULONG, PULONG);
 
-static GUID DummyGuid = { 0xDEADBEEF, 0x1234, 0x5678, {0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00,0x11} };
+static GUID DummyGuid = {
+    0xDEADBEEF, 0x1234, 0x5678,
+    {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11}
+};
 
-/* Get kernel base of ntoskrnl */
+static void EnablePrivilege(void)
+{
+    BOOLEAN was;
+    RtlAdjustPrivilege(22, TRUE, FALSE, &was);
+}
+
 static ULONG_PTR GetNtoskrnlBase(void)
 {
     ULONG size = 0;
     NtQuerySystemInformation(SystemModuleInformation, NULL, 0, &size);
     if (!size) return 0;
 
-    RTL_PROCESS_MODULES *mods = (RTL_PROCESS_MODULES *)malloc(size);
-    if (NtQuerySystemInformation(SystemModuleInformation, mods, size, &size) < 0) {
-        free(mods);
+    MODULE_LIST *list = (MODULE_LIST *)malloc(size);
+    if (NtQuerySystemInformation(SystemModuleInformation, list, size, &size) < 0) {
+        free(list);
         return 0;
     }
-
-    ULONG_PTR base = (ULONG_PTR)mods->Modules[0].ImageBase;  // ntoskrnl is always first
-    free(mods);
+    ULONG_PTR base = (ULONG_PTR)list->Modules[0].ImageBase;
+    free(list);
     return base;
 }
 
-/* Resolve exported function from ntoskrnl on disk */
-static ULONG_PTR GetKernelExport(ULONG_PTR kernelBase, const char *funcName)
+static ULONG_PTR GetKernelExport(ULONG_PTR base, const char *name)
 {
     HMODULE ntk = LoadLibraryExA("ntoskrnl.exe", NULL, DONT_RESOLVE_DLL_REFERENCES);
     if (!ntk) return 0;
-
-    ULONG_PTR offset = (ULONG_PTR)GetProcAddress(ntk, funcName) - (ULONG_PTR)ntk;
+    ULONG_PTR rva = (ULONG_PTR)GetProcAddress(ntk, name) - (ULONG_PTR)ntk;
     FreeLibrary(ntk);
-    return kernelBase + offset;
+    return base + rva;
 }
 
-/* Send command through GetVariable hook */
-static void SendCommand(COMMAND *cmd)
+static void SendCall(CALL_COMMAND *cmd)
 {
-    BOOLEAN wasEnabled;
-    RtlAdjustPrivilege(22, TRUE, FALSE, &wasEnabled);  // SE_SYSTEM_ENVIRONMENT_PRIVILEGE
-
     UNICODE_STRING name;
     name.Buffer = L"HookVar";
-    name.Length = 14;         // 7 chars * 2
+    name.Length = 14;
     name.MaximumLength = 16;
 
-    NtSetSystemEnvironmentValueEx(&name, &DummyGuid, cmd, sizeof(*cmd), ATTRIBUTES);
+    NtSetSystemEnvironmentValueEx(
+        &name, &DummyGuid, cmd, sizeof(*cmd), ATTRIBUTES);
+}
+
+// Initialize: send MmGetSystemRoutineAddress to driver
+static int InitDriver(void)
+{
+    ULONG_PTR base = GetNtoskrnlBase();
+    if (!base) {
+        printf("[-] Failed to get ntoskrnl base\n");
+        return 0;
+    }
+
+    ULONG_PTR mmGet = GetKernelExport(base, "MmGetSystemRoutineAddress");
+    if (!mmGet) {
+        printf("[-] Failed to resolve MmGetSystemRoutineAddress\n");
+        return 0;
+    }
+
+    printf("[+] MmGetSystemRoutineAddress: %llx\n", (unsigned long long)mmGet);
+
+    CALL_COMMAND cmd = {0};
+    cmd.Magic = CMD_MAGIC;
+    cmd.FunctionName[0] = L'!';   // init signal
+    cmd.FunctionName[1] = 0;
+    cmd.ArgCount = 0;
+    cmd.Args[0] = mmGet;
+    cmd.Status = 0;
+
+    SendCall(&cmd);
+    return cmd.Status == 1;
+}
+
+// Call any ntoskrnl function by name
+static unsigned long long CallKernel(
+    const wchar_t *funcName,
+    unsigned int   argCount,
+    unsigned long long *args,
+    unsigned int  *outStatus)
+{
+    CALL_COMMAND cmd = {0};
+    cmd.Magic = CMD_MAGIC;
+    cmd.Status = 0;
+    cmd.ArgCount = argCount;
+
+    // Copy function name
+    for (int i = 0; i < 63 && funcName[i]; i++)
+        cmd.FunctionName[i] = funcName[i];
+
+    // Copy args
+    for (unsigned int i = 0; i < argCount && i < MAX_ARGS; i++)
+        cmd.Args[i] = args[i];
+
+    SendCall(&cmd);
+
+    if (outStatus) *outStatus = cmd.Status;
+    return cmd.ReturnValue;
 }
 
 int main(void)
 {
-    ULONG_PTR base = GetNtoskrnlBase();
-    if (!base) {
-        printf("Failed to get ntoskrnl base\n");
+    EnablePrivilege();
+
+    if (!InitDriver()) {
+        printf("[-] Driver init failed\n");
         return 1;
     }
-    printf("ntoskrnl base: %llx\n", (unsigned long long)base);
+    printf("[+] Driver initialized\n\n");
 
-    ULONG_PTR mmGet = GetKernelExport(base, "MmGetSystemRoutineAddress");
-    if (!mmGet) {
-        printf("Failed to resolve MmGetSystemRoutineAddress\n");
-        return 1;
-    }
-    printf("MmGetSystemRoutineAddress: %llx\n", (unsigned long long)mmGet);
+    // Example: call PsGetCurrentProcessId()
+    unsigned int status = 0;
+    unsigned long long pid = CallKernel(L"PsGetCurrentProcessId", 0, NULL, &status);
+    printf("[*] PsGetCurrentProcessId() = %llu (status: %u)\n", pid, status);
 
-    // Send it to the EFI driver
-    COMMAND cmd = {0};
-    cmd.Magic   = CMD_MAGIC;
-    cmd.Command = CMD_GET_ROUTINE;
-    cmd.Data[0] = mmGet;
-
-    SendCommand(&cmd);
-
-    if (cmd.Data[3] == 1)
-        printf("Driver ack'd - MmGetSystemRoutineAddress is set\n");
-    else
-        printf("No ack from driver\n");
+    // Example: call PsLookupProcessByProcessId(pid, &eprocess)
+    unsigned long long eprocess = 0;
+    unsigned long long args2[] = { pid, (unsigned long long)&eprocess };
+    unsigned long long ntstatus = CallKernel(L"PsLookupProcessByProcessId", 2, args2, &status);
+    printf("[*] PsLookupProcessByProcessId(%llu) = 0x%llx, EPROCESS = %llx\n",
+           pid, ntstatus, eprocess);
 
     return 0;
 }
