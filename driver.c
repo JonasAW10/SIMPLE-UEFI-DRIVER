@@ -1,180 +1,269 @@
 #include <Uefi.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
-#include <Library/UefiDriverEntryPoint.h>
+#include <Library/UefiLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/BaseLib.h>
-#include <Guid/EventGroup.h>
+
 #define CMD_MAGIC   0x12345678
 #define MAX_ARGS    8
 
-typedef UINT64 (EFIAPI *GENERIC_FN)();
-typedef VOID * (EFIAPI *MM_GET_SYSTEM_ROUTINE_ADDRESS)(IN VOID *Name);
-
 typedef struct {
-    UINT32   Magic;
-    CHAR16   FunctionName[64];
-    UINT32   ArgCount;
-    UINT64   Args[MAX_ARGS];
-    UINT64   ReturnValue;
-    UINT32   Status;
+    UINT32  Magic;
+    CHAR16  FunctionName[64];
+    UINT32  ArgCount;
+    UINT64  Args[MAX_ARGS];
+    UINT64  ReturnValue;
+    UINT32  Status;
 } CALL_COMMAND;
 
-static EFI_GET_VARIABLE              gOrigGetVariable;
-static EFI_SET_VARIABLE              gOrigSetVariable;
-static EFI_GET_NEXT_VARIABLE_NAME    gOrigGetNextVariableName;
-static EFI_QUERY_VARIABLE_INFO       gOrigQueryVariableInfo;
-static EFI_EVENT                     gVamEvent;
-static MM_GET_SYSTEM_ROUTINE_ADDRESS gMmGetSystemRoutineAddress;
+#pragma pack(push, 1)
+typedef struct {
+    UINT16 Limit;
+    UINT64 Base;
+} IDTR;
 
-static UINT64
-DispatchCall (GENERIC_FN Fn, UINT32 Count, UINT64 *A)
+typedef struct {
+    UINT16 OffsetLow;
+    UINT16 Selector;
+    UINT8  IST;
+    UINT8  TypeAttr;
+    UINT16 OffsetMid;
+    UINT32 OffsetHigh;
+    UINT32 Reserved;
+} IDT_ENTRY;
+#pragma pack(pop)
+
+typedef struct {
+    UINT32 VirtualAddress;
+    UINT32 Size;
+} PE_DATA_DIRECTORY;
+
+typedef struct {
+    UINT32 Characteristics;
+    UINT32 TimeDateStamp;
+    UINT16 MajorVersion;
+    UINT16 MinorVersion;
+    UINT32 Name;
+    UINT32 Base;
+    UINT32 NumberOfFunctions;
+    UINT32 NumberOfNames;
+    UINT32 AddressOfFunctions;
+    UINT32 AddressOfNames;
+    UINT32 AddressOfNameOrdinals;
+} PE_EXPORT_DIRECTORY;
+
+// Function pointer types
+typedef UINT64 (EFIAPI *fn_MmGetSystemRoutineAddress)(void *Name);
+typedef UINT64 (*fn_generic)();
+
+// Stored state
+static fn_MmGetSystemRoutineAddress gMmGetSystemRoutineAddress = NULL;
+static BOOLEAN gInitialized = FALSE;
+
+// Original SetVariable
+static EFI_SET_VARIABLE gOrigSetVariable = NULL;
+
+// -------------------------------------------------------------------
+// Find ntoskrnl base via IDT
+// -------------------------------------------------------------------
+static UINT64 FindNtoskrnlBase(void)
 {
-    switch (Count) {
-    case 0:  return Fn();
-    case 1:  return Fn(A[0]);
-    case 2:  return Fn(A[0],A[1]);
-    case 3:  return Fn(A[0],A[1],A[2]);
-    case 4:  return Fn(A[0],A[1],A[2],A[3]);
-    case 5:  return Fn(A[0],A[1],A[2],A[3],A[4]);
-    case 6:  return Fn(A[0],A[1],A[2],A[3],A[4],A[5]);
-    case 7:  return Fn(A[0],A[1],A[2],A[3],A[4],A[5],A[6]);
-    case 8:  return Fn(A[0],A[1],A[2],A[3],A[4],A[5],A[6],A[7]);
-    default: return 0;
+    IDTR idtr;
+    AsmReadIdtr((IA32_DESCRIPTOR *)&idtr);
+
+    IDT_ENTRY *idt = (IDT_ENTRY *)idtr.Base;
+
+    // Page fault handler (0x0E) points into ntoskrnl
+    UINT64 handler = (UINT64)idt[0x0E].OffsetLow
+                   | ((UINT64)idt[0x0E].OffsetMid  << 16)
+                   | ((UINT64)idt[0x0E].OffsetHigh  << 32);
+
+    if (!handler)
+        return 0;
+
+    // Page-align and scan backwards for MZ header
+    UINT64 addr = handler & ~0xFFFULL;
+
+    for (UINT32 i = 0; i < 0x400; i++) {
+        if (*(UINT16 *)addr == 0x5A4D) {
+            UINT32 peOff = *(UINT32 *)(addr + 0x3C);
+            if (peOff < 0x1000 && *(UINT32 *)(addr + peOff) == 0x00004550) {
+                return addr;
+            }
+        }
+        addr -= 0x1000;
     }
+
+    return 0;
 }
 
-static EFI_STATUS EFIAPI
-HookedGetVariable (
-    IN     CHAR16    *VariableName,
-    IN     EFI_GUID  *VendorGuid,
-    OUT    UINT32    *Attributes    OPTIONAL,
-    IN OUT UINTN     *DataSize,
-    OUT    VOID      *Data          OPTIONAL
-    )
+// -------------------------------------------------------------------
+// Parse PE export table to find a function by name
+// -------------------------------------------------------------------
+static UINT64 GetExportByName(UINT64 base, const char *targetName)
 {
-    DisableInterrupts();
+    UINT32 peOff = *(UINT32 *)(base + 0x3C);
+    UINT64 peHdr = base + peOff;
 
-    if (VariableName != NULL && Data != NULL &&
-        *DataSize >= sizeof(CALL_COMMAND))
-    {
-        CALL_COMMAND *Cmd = (CALL_COMMAND *)Data;
+    // Optional header starts at PE + 0x18, export dir is data directory[0]
+    // For PE32+: optional header offset 0x70 = NumberOfRvaAndSizes
+    //            data directories start at 0x78
+    //            export directory = data directory[0]
+    UINT32 exportRva  = *(UINT32 *)(peHdr + 0x18 + 0x70);
+    UINT32 exportSize = *(UINT32 *)(peHdr + 0x18 + 0x74);
 
-        if (Cmd->Magic == CMD_MAGIC && Cmd->Status == 0)
-        {
-            if (gMmGetSystemRoutineAddress == NULL)
-            {
-                if (Cmd->ArgCount == 0 && Cmd->FunctionName[0] == L'!')
-                {
-                    gMmGetSystemRoutineAddress =
-                        (MM_GET_SYSTEM_ROUTINE_ADDRESS)Cmd->Args[0];
-                    Cmd->Status = 1;
-                    EnableInterrupts();
-                    return EFI_SUCCESS;
-                }
-                Cmd->Status = 2;
-                EnableInterrupts();
+    if (!exportRva || !exportSize)
+        return 0;
+
+    PE_EXPORT_DIRECTORY *exports = (PE_EXPORT_DIRECTORY *)(base + exportRva);
+
+    UINT32 *names    = (UINT32 *)(base + exports->AddressOfNames);
+    UINT16 *ordinals = (UINT16 *)(base + exports->AddressOfNameOrdinals);
+    UINT32 *funcs    = (UINT32 *)(base + exports->AddressOfFunctions);
+
+    for (UINT32 i = 0; i < exports->NumberOfNames; i++) {
+        const char *name = (const char *)(base + names[i]);
+
+        // strcmp
+        const char *a = name;
+        const char *b = targetName;
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (*a == *b) {
+            UINT32 rva = funcs[ordinals[i]];
+            // Check for forwarded export
+            if (rva >= exportRva && rva < exportRva + exportSize)
+                continue;
+            return base + rva;
+        }
+    }
+
+    return 0;
+}
+
+// -------------------------------------------------------------------
+// Initialize: find ntoskrnl + resolve MmGetSystemRoutineAddress
+// -------------------------------------------------------------------
+static BOOLEAN DriverInit(void)
+{
+    UINT64 ntBase = FindNtoskrnlBase();
+    if (!ntBase)
+        return FALSE;
+
+    UINT64 mmGet = GetExportByName(ntBase, "MmGetSystemRoutineAddress");
+    if (!mmGet)
+        return FALSE;
+
+    gMmGetSystemRoutineAddress = (fn_MmGetSystemRoutineAddress)mmGet;
+    gInitialized = TRUE;
+
+    return TRUE;
+}
+
+// -------------------------------------------------------------------
+// Resolve and call a kernel function by name
+// -------------------------------------------------------------------
+static void HandleCall(CALL_COMMAND *cmd)
+{
+    if (!gInitialized) {
+        cmd->Status = 0;
+        return;
+    }
+
+    // Build UNICODE_STRING for MmGetSystemRoutineAddress
+    // MmGetSystemRoutineAddress expects PUNICODE_STRING
+    typedef struct {
+        UINT16  Length;
+        UINT16  MaximumLength;
+        CHAR16 *Buffer;
+    } UNICODE_STR;
+
+    UNICODE_STR ustr;
+    UINT32 len = 0;
+    while (cmd->FunctionName[len] && len < 63) len++;
+
+    ustr.Length        = (UINT16)(len * sizeof(CHAR16));
+    ustr.MaximumLength = (UINT16)((len + 1) * sizeof(CHAR16));
+    ustr.Buffer        = cmd->FunctionName;
+
+    UINT64 func = gMmGetSystemRoutineAddress(&ustr);
+    if (!func) {
+        cmd->Status = 0;
+        return;
+    }
+
+    fn_generic fn = (fn_generic)func;
+
+    switch (cmd->ArgCount) {
+    case 0:
+        cmd->ReturnValue = fn();
+        break;
+    case 1:
+        cmd->ReturnValue = ((UINT64(*)(UINT64))fn)(
+            cmd->Args[0]);
+        break;
+    case 2:
+        cmd->ReturnValue = ((UINT64(*)(UINT64,UINT64))fn)(
+            cmd->Args[0], cmd->Args[1]);
+        break;
+    case 3:
+        cmd->ReturnValue = ((UINT64(*)(UINT64,UINT64,UINT64))fn)(
+            cmd->Args[0], cmd->Args[1], cmd->Args[2]);
+        break;
+    case 4:
+        cmd->ReturnValue = ((UINT64(*)(UINT64,UINT64,UINT64,UINT64))fn)(
+            cmd->Args[0], cmd->Args[1], cmd->Args[2], cmd->Args[3]);
+        break;
+    default:
+        cmd->Status = 0;
+        return;
+    }
+
+    cmd->Status = 1;
+}
+
+// -------------------------------------------------------------------
+// Hooked SetVariable
+// -------------------------------------------------------------------
+static EFI_STATUS EFIAPI HookedSetVariable(
+    IN CHAR16   *VariableName,
+    IN EFI_GUID *VendorGuid,
+    IN UINT32    Attributes,
+    IN UINTN     DataSize,
+    IN VOID     *Data)
+{
+    if (DataSize == sizeof(CALL_COMMAND) && Data) {
+        CALL_COMMAND *cmd = (CALL_COMMAND *)Data;
+
+        if (cmd->Magic == CMD_MAGIC) {
+            // Init command
+            if (cmd->FunctionName[0] == L'!' && cmd->FunctionName[1] == 0) {
+                cmd->Status = DriverInit() ? 1 : 0;
                 return EFI_SUCCESS;
             }
 
-            VOID *Addr = gMmGetSystemRoutineAddress(Cmd->FunctionName);
-            if (Addr == NULL)
-            {
-                Cmd->Status = 2;
-                EnableInterrupts();
-                return EFI_SUCCESS;
-            }
-
-            if (Cmd->ArgCount > MAX_ARGS)
-                Cmd->ArgCount = MAX_ARGS;
-
-            Cmd->ReturnValue = DispatchCall(
-                                   (GENERIC_FN)Addr,
-                                   Cmd->ArgCount,
-                                   Cmd->Args);
-            Cmd->Status = 1;
-            EnableInterrupts();
+            // Function call
+            HandleCall(cmd);
             return EFI_SUCCESS;
         }
     }
 
-    EFI_STATUS Status = gOrigGetVariable(VariableName, VendorGuid, Attributes, DataSize, Data);
-    EnableInterrupts();
-    return Status;
-}
-
-static EFI_STATUS EFIAPI
-HookedSetVariable (
-    IN CHAR16    *VariableName,
-    IN EFI_GUID  *VendorGuid,
-    IN UINT32     Attributes,
-    IN UINTN      DataSize,
-    IN VOID      *Data
-    )
-{
     return gOrigSetVariable(VariableName, VendorGuid, Attributes, DataSize, Data);
 }
 
-static EFI_STATUS EFIAPI
-HookedGetNextVariableName (
-    IN OUT UINTN     *VariableNameSize,
-    IN OUT CHAR16    *VariableName,
-    IN OUT EFI_GUID  *VendorGuid
-    )
-{
-    return gOrigGetNextVariableName(VariableNameSize, VariableName, VendorGuid);
-}
-
-static EFI_STATUS EFIAPI
-HookedQueryVariableInfo (
-    IN  UINT32   Attributes,
-    OUT UINT64  *MaximumVariableStorageSize,
-    OUT UINT64  *RemainingVariableStorageSize,
-    OUT UINT64  *MaximumVariableSize
-    )
-{
-    return gOrigQueryVariableInfo(Attributes, MaximumVariableStorageSize,
-                                  RemainingVariableStorageSize, MaximumVariableSize);
-}
-
-static VOID EFIAPI
-VirtualAddressMapChangeEvent (
-    IN EFI_EVENT  Event,
-    IN VOID       *Context
-    )
-{
-    gRT->ConvertPointer(0, (VOID **)&gOrigGetVariable);
-    gRT->ConvertPointer(0, (VOID **)&gOrigSetVariable);
-    gRT->ConvertPointer(0, (VOID **)&gOrigGetNextVariableName);
-    gRT->ConvertPointer(0, (VOID **)&gOrigQueryVariableInfo);
-    gRT->ConvertPointer(0, (VOID **)&gMmGetSystemRoutineAddress);
-}
-
-EFI_STATUS EFIAPI
-RuntimeDriverEntry (
+// -------------------------------------------------------------------
+// Entry point
+// -------------------------------------------------------------------
+EFI_STATUS EFIAPI DriverEntry(
     IN EFI_HANDLE        ImageHandle,
-    IN EFI_SYSTEM_TABLE  *SystemTable
-    )
+    IN EFI_SYSTEM_TABLE *SystemTable)
 {
-    gOrigGetVariable         = gRT->GetVariable;
-    gOrigSetVariable         = gRT->SetVariable;
-    gOrigGetNextVariableName = gRT->GetNextVariableName;
-    gOrigQueryVariableInfo   = gRT->QueryVariableInfo;
+    gOrigSetVariable = gRT->SetVariable;
+    gRT->SetVariable = HookedSetVariable;
 
-    gRT->GetVariable         = HookedGetVariable;
-    gRT->SetVariable         = HookedSetVariable;
-    gRT->GetNextVariableName = HookedGetNextVariableName;
-    gRT->QueryVariableInfo   = HookedQueryVariableInfo;
-
+    // Recalculate CRC32
     gRT->Hdr.CRC32 = 0;
     gBS->CalculateCrc32((UINT8 *)gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
 
-    gBS->CreateEventEx(
-        EVT_NOTIFY_SIGNAL,
-        TPL_NOTIFY,
-        VirtualAddressMapChangeEvent,
-        NULL,
-        &gEfiEventVirtualAddressChangeGuid,
-        &gVamEvent);
-    
     return EFI_SUCCESS;
 }
