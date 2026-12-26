@@ -21,6 +21,9 @@ typedef struct {
 } CALL_COMMAND;
 
 static EFI_GET_VARIABLE              gOrigGetVariable;
+static EFI_SET_VARIABLE              gOrigSetVariable;
+static EFI_GET_NEXT_VARIABLE_NAME    gOrigGetNextVariableName;
+static EFI_QUERY_VARIABLE_INFO       gOrigQueryVariableInfo;
 static EFI_EVENT                     gVamEvent;
 static MM_GET_SYSTEM_ROUTINE_ADDRESS gMmGetSystemRoutineAddress;
 
@@ -92,6 +95,40 @@ HookedGetVariable (
     return gOrigGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
 }
 
+static EFI_STATUS EFIAPI
+HookedSetVariable (
+    IN CHAR16    *VariableName,
+    IN EFI_GUID  *VendorGuid,
+    IN UINT32     Attributes,
+    IN UINTN      DataSize,
+    IN VOID      *Data
+    )
+{
+    return gOrigSetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+}
+
+static EFI_STATUS EFIAPI
+HookedGetNextVariableName (
+    IN OUT UINTN     *VariableNameSize,
+    IN OUT CHAR16    *VariableName,
+    IN OUT EFI_GUID  *VendorGuid
+    )
+{
+    return gOrigGetNextVariableName (VariableNameSize, VariableName, VendorGuid);
+}
+
+static EFI_STATUS EFIAPI
+HookedQueryVariableInfo (
+    IN  UINT32   Attributes,
+    OUT UINT64  *MaximumVariableStorageSize,
+    OUT UINT64  *RemainingVariableStorageSize,
+    OUT UINT64  *MaximumVariableSize
+    )
+{
+    return gOrigQueryVariableInfo (Attributes, MaximumVariableStorageSize,
+                                  RemainingVariableStorageSize, MaximumVariableSize);
+}
+
 static VOID EFIAPI
 VirtualAddressMapChangeEvent (
     IN EFI_EVENT  Event,
@@ -99,6 +136,9 @@ VirtualAddressMapChangeEvent (
     )
 {
     gRT->ConvertPointer (0, (VOID **)&gOrigGetVariable);
+    gRT->ConvertPointer (0, (VOID **)&gOrigSetVariable);
+    gRT->ConvertPointer (0, (VOID **)&gOrigGetNextVariableName);
+    gRT->ConvertPointer (0, (VOID **)&gOrigQueryVariableInfo);
 }
 
 EFI_STATUS EFIAPI
@@ -107,8 +147,15 @@ RuntimeDriverEntry (
     IN EFI_SYSTEM_TABLE  *SystemTable
     )
 {
-    gOrigGetVariable    = gRT->GetVariable;
-    gRT->GetVariable    = HookedGetVariable;
+    gOrigGetVariable        = gRT->GetVariable;
+    gOrigSetVariable        = gRT->SetVariable;
+    gOrigGetNextVariableName = gRT->GetNextVariableName;
+    gOrigQueryVariableInfo  = gRT->QueryVariableInfo;
+
+    gRT->GetVariable        = HookedGetVariable;
+    gRT->SetVariable        = HookedSetVariable;
+    gRT->GetNextVariableName = HookedGetNextVariableName;
+    gRT->QueryVariableInfo  = HookedQueryVariableInfo;
 
     gBS->CreateEventEx (
         EVT_NOTIFY_SIGNAL,
