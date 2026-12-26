@@ -157,6 +157,9 @@ RuntimeDriverEntry (
     gRT->GetNextVariableName = HookedGetNextVariableName;
     gRT->QueryVariableInfo  = HookedQueryVariableInfo;
 
+    gRT->Hdr.CRC32 = 0;
+    gBS->CalculateCrc32 ((UINT8 *)gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
+
     gBS->CreateEventEx (
         EVT_NOTIFY_SIGNAL,
         TPL_NOTIFY,
