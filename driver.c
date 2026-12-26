@@ -108,35 +108,47 @@ VirtualAddressMapChangeEvent (
     gRT->ConvertPointer(0, (VOID **)&gMmGetSystemRoutineAddress);
 }
 
+}
+
+
+
 static BOOLEAN
 PatchCopyMemCall (VOID)
 {
     UINT8 *Scan = (UINT8 *)gRT->GetVariable;
 
-    for (UINTN i = 0; i < 0x300; i++) {
-        if (Scan[i] != 0xE8)
-            continue;
+    for (UINTN i = 0; i < 0x300; ) {
+        UINTN Len = LdeGetLength(&Scan[i]);
+        if (Len == 0) {
+            break;
+        }
 
-        INT32 Rel = *(INT32 *)&Scan[i + 1];
-        UINT8 *Target = &Scan[i + 5] + Rel;
+        if (Len == 5 && Scan[i] == 0xE8) {
+            INT32 Rel = *(INT32 *)&Scan[i + 1];
+            UINT8 *Target = &Scan[i + 5] + Rel;
 
-        for (UINTN j = 0; j < 0x40; j++) {
-            if (Target[j] == 0xF3 &&
-               (Target[j+1] == 0xA4 ||
-               (Target[j+1] == 0x48 && Target[j+2] == 0xA5)))
-            {
-                gOrigCopyMem = (COPY_MEM_FN)Target;
+            for (UINTN j = 0; j < 0x40; j++) {
+                if (Target[j] == 0xF3 &&
+                   (Target[j+1] == 0xA4 ||
+                   (Target[j+1] == 0x48 && Target[j+2] == 0xA5)))
+                {
+                    gOrigCopyMem = (COPY_MEM_FN)Target;
 
-                INT32 NewRel = (INT32)((UINT8 *)HookedCopyMem - &Scan[i + 5]);
-                *(INT32 *)&Scan[i + 1] = NewRel;
+                    INT32 NewRel = (INT32)((UINT8 *)HookedCopyMem - &Scan[i + 5]);
+                    *(INT32 *)&Scan[i + 1] = NewRel;
 
-                return TRUE;
+                    return TRUE;
+                }
             }
         }
+
+        i += Len;
     }
 
     return FALSE;
 }
+
+
 
 EFI_STATUS EFIAPI
 RuntimeDriverEntry (
