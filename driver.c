@@ -4,6 +4,7 @@
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Guid/EventGroup.h>
 
 #define CMD_MAGIC   0x12345678
 #define MAX_ARGS    8
@@ -23,6 +24,7 @@ typedef struct {
 
 static COPY_MEM_FN                   gOrigCopyMem;
 static MM_GET_SYSTEM_ROUTINE_ADDRESS gMmGetSystemRoutineAddress;
+static EFI_EVENT                     gVamEvent;
 
 static UINT64
 DispatchCall (GENERIC_FN Fn, UINT32 Count, UINT64 *A)
@@ -48,6 +50,8 @@ HookedCopyMem (
     IN  UINTN   Length
     )
 {
+    DisableInterrupts();
+
     if (Dest != NULL && Length >= sizeof(CALL_COMMAND))
     {
         CALL_COMMAND *Cmd = (CALL_COMMAND *)Dest;
@@ -61,9 +65,11 @@ HookedCopyMem (
                     gMmGetSystemRoutineAddress =
                         (MM_GET_SYSTEM_ROUTINE_ADDRESS)Cmd->Args[0];
                     Cmd->Status = 1;
+                    EnableInterrupts();
                     return;
                 }
                 Cmd->Status = 2;
+                EnableInterrupts();
                 return;
             }
 
@@ -71,6 +77,7 @@ HookedCopyMem (
             if (Addr == NULL)
             {
                 Cmd->Status = 2;
+                EnableInterrupts();
                 return;
             }
 
@@ -82,11 +89,23 @@ HookedCopyMem (
                                    Cmd->ArgCount,
                                    Cmd->Args);
             Cmd->Status = 1;
+            EnableInterrupts();
             return;
         }
     }
 
     gOrigCopyMem(Dest, Src, Length);
+    EnableInterrupts();
+}
+
+static VOID EFIAPI
+VirtualAddressMapChangeEvent (
+    IN EFI_EVENT  Event,
+    IN VOID       *Context
+    )
+{
+    gRT->ConvertPointer(0, (VOID **)&gOrigCopyMem);
+    gRT->ConvertPointer(0, (VOID **)&gMmGetSystemRoutineAddress);
 }
 
 static BOOLEAN
@@ -128,6 +147,14 @@ RuntimeDriverEntry (
     if (!PatchCopyMemCall()) {
         return EFI_NOT_FOUND;
     }
+
+    gBS->CreateEventEx(
+        EVT_NOTIFY_SIGNAL,
+        TPL_NOTIFY,
+        VirtualAddressMapChangeEvent,
+        NULL,
+        &gEfiEventVirtualAddressChangeGuid,
+        &gVamEvent);
 
     return EFI_SUCCESS;
 }
