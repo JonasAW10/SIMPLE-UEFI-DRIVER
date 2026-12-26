@@ -48,6 +48,7 @@ static GUID DummyGuid = {
 static void EnablePrivilege(void)
 {
     BOOLEAN was;
+    RtlAdjustPrivilege(10, TRUE, FALSE, &was);
     RtlAdjustPrivilege(22, TRUE, FALSE, &was);
 }
 
@@ -58,6 +59,8 @@ static ULONG_PTR GetNtoskrnlBase(void)
     if (!size) return 0;
 
     MODULE_LIST *list = (MODULE_LIST *)malloc(size);
+    if (!list) return 0;
+
     if (NtQuerySystemInformation(SystemModuleInformation, list, size, &size) < 0) {
         free(list);
         return 0;
