@@ -7,18 +7,13 @@
 #define CMD_MAGIC   0x12345678
 #define MAX_ARGS    8
 
-#define EFI_VARIABLE_NON_VOLATILE                 0x00000001
-#define EFI_VARIABLE_BOOTSERVICE_ACCESS           0x00000002
-#define EFI_VARIABLE_RUNTIME_ACCESS               0x00000004
-#define ATTRIBUTES (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
-
 typedef struct {
     unsigned int    Magic;
     wchar_t         FunctionName[64];
     unsigned int    ArgCount;
     unsigned long long Args[MAX_ARGS];
     unsigned long long ReturnValue;
-    unsigned int    Status;   // 0=pending, 1=success, 2=failed
+    unsigned int    Status;
 } CALL_COMMAND;
 
 #define SystemModuleInformation 11
@@ -42,7 +37,7 @@ typedef struct {
 } MODULE_LIST;
 
 extern NTSTATUS NTAPI RtlAdjustPrivilege(ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
-extern NTSTATUS NTAPI NtSetSystemEnvironmentValueEx(PUNICODE_STRING, LPGUID, PVOID, ULONG, ULONG);
+extern NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING, LPGUID, PVOID, PULONG, PULONG);
 extern NTSTATUS NTAPI NtQuerySystemInformation(ULONG, PVOID, ULONG, PULONG);
 
 static GUID DummyGuid = {
@@ -88,11 +83,13 @@ static void SendCall(CALL_COMMAND *cmd)
     name.Length = 14;
     name.MaximumLength = 16;
 
-    NtSetSystemEnvironmentValueEx(
-        &name, &DummyGuid, cmd, sizeof(*cmd), ATTRIBUTES);
+    ULONG len = sizeof(*cmd);
+    ULONG attr = 0;
+
+    NtQuerySystemEnvironmentValueEx(
+        &name, &DummyGuid, cmd, &len, &attr);
 }
 
-// Initialize: send MmGetSystemRoutineAddress to driver
 static int InitDriver(void)
 {
     ULONG_PTR base = GetNtoskrnlBase();
@@ -111,7 +108,7 @@ static int InitDriver(void)
 
     CALL_COMMAND cmd = {0};
     cmd.Magic = CMD_MAGIC;
-    cmd.FunctionName[0] = L'!';   // init signal
+    cmd.FunctionName[0] = L'!';
     cmd.FunctionName[1] = 0;
     cmd.ArgCount = 0;
     cmd.Args[0] = mmGet;
@@ -121,7 +118,6 @@ static int InitDriver(void)
     return cmd.Status == 1;
 }
 
-// Call any ntoskrnl function by name
 static unsigned long long CallKernel(
     const wchar_t *funcName,
     unsigned int   argCount,
@@ -133,11 +129,9 @@ static unsigned long long CallKernel(
     cmd.Status = 0;
     cmd.ArgCount = argCount;
 
-    // Copy function name
     for (int i = 0; i < 63 && funcName[i]; i++)
         cmd.FunctionName[i] = funcName[i];
 
-    // Copy args
     for (unsigned int i = 0; i < argCount && i < MAX_ARGS; i++)
         cmd.Args[i] = args[i];
 
@@ -157,12 +151,10 @@ int main(void)
     }
     printf("[+] Driver initialized\n\n");
 
-    // Example: call PsGetCurrentProcessId()
     unsigned int status = 0;
     unsigned long long pid = CallKernel(L"PsGetCurrentProcessId", 0, NULL, &status);
     printf("[*] PsGetCurrentProcessId() = %llu (status: %u)\n", pid, status);
 
-    // Example: call PsLookupProcessByProcessId(pid, &eprocess)
     unsigned long long eprocess = 0;
     unsigned long long args2[] = { pid, (unsigned long long)&eprocess };
     unsigned long long ntstatus = CallKernel(L"PsLookupProcessByProcessId", 2, args2, &status);
