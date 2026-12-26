@@ -79,7 +79,8 @@ static ULONG_PTR GetKernelExport(ULONG_PTR base, const char *name)
 static void SendCall(CALL_COMMAND *cmd)
 {
     UNICODE_STRING name;
-    name.Buffer = L"HookVar";
+    WCHAR buf[] = L"HookVar";
+    name.Buffer = buf;
     name.Length = 14;
     name.MaximumLength = 16;
 
