@@ -55,16 +55,23 @@ static void EnablePrivilege(void)
 static ULONG_PTR GetNtoskrnlBase(void)
 {
     ULONG size = 0;
-    NtQuerySystemInformation(SystemModuleInformation, NULL, 0, &size);
+    NTSTATUS st = NtQuerySystemInformation(SystemModuleInformation, NULL, 0, &size);
+    printf("[*] Size query: NTSTATUS=0x%08lX, size=%lu\n", (unsigned long)st, size);
     if (!size) return 0;
 
     MODULE_LIST *list = (MODULE_LIST *)malloc(size);
     if (!list) return 0;
 
-    if (NtQuerySystemInformation(SystemModuleInformation, list, size, &size) < 0) {
+    st = NtQuerySystemInformation(SystemModuleInformation, list, size, &size);
+    printf("[*] Data query: NTSTATUS=0x%08lX\n", (unsigned long)st);
+    if (st < 0) {
         free(list);
         return 0;
     }
+
+    printf("[*] NumberOfModules: %lu\n", list->NumberOfModules);
+    printf("[*] First module: %s @ %p\n", list->Modules[0].FullPathName, list->Modules[0].ImageBase);
+
     ULONG_PTR base = (ULONG_PTR)list->Modules[0].ImageBase;
     free(list);
     return base;
