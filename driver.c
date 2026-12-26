@@ -3,13 +3,14 @@
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/BaseLib.h>
-#include <Guid/EventGroup.h>
+#include <Library/BaseMemoryLib.h>
 
 #define CMD_MAGIC   0x12345678
 #define MAX_ARGS    8
 
 typedef UINT64 (EFIAPI *GENERIC_FN)();
 typedef VOID * (EFIAPI *MM_GET_SYSTEM_ROUTINE_ADDRESS)(IN VOID *Name);
+typedef VOID   (EFIAPI *COPY_MEM_FN)(OUT VOID *Dest, IN VOID *Src, IN UINTN Length);
 
 typedef struct {
     UINT32   Magic;
@@ -20,11 +21,7 @@ typedef struct {
     UINT32   Status;
 } CALL_COMMAND;
 
-static EFI_GET_VARIABLE              gOrigGetVariable;
-static EFI_SET_VARIABLE              gOrigSetVariable;
-static EFI_GET_NEXT_VARIABLE_NAME    gOrigGetNextVariableName;
-static EFI_QUERY_VARIABLE_INFO       gOrigQueryVariableInfo;
-static EFI_EVENT                     gVamEvent;
+static COPY_MEM_FN                   gOrigCopyMem;
 static MM_GET_SYSTEM_ROUTINE_ADDRESS gMmGetSystemRoutineAddress;
 
 static UINT64
@@ -44,21 +41,16 @@ DispatchCall (GENERIC_FN Fn, UINT32 Count, UINT64 *A)
     }
 }
 
-static EFI_STATUS EFIAPI
-HookedGetVariable (
-    IN     CHAR16    *VariableName,
-    IN     EFI_GUID  *VendorGuid,
-    OUT    UINT32    *Attributes    OPTIONAL,
-    IN OUT UINTN     *DataSize,
-    OUT    VOID      *Data          OPTIONAL
+static VOID EFIAPI
+HookedCopyMem (
+    OUT VOID   *Dest,
+    IN  VOID   *Src,
+    IN  UINTN   Length
     )
 {
-    DisableInterrupts ();
-
-    if (VariableName != NULL && Data != NULL &&
-        *DataSize >= sizeof(CALL_COMMAND))
+    if (Dest != NULL && Length >= sizeof(CALL_COMMAND))
     {
-        CALL_COMMAND *Cmd = (CALL_COMMAND *)Data;
+        CALL_COMMAND *Cmd = (CALL_COMMAND *)Dest;
 
         if (Cmd->Magic == CMD_MAGIC && Cmd->Status == 0)
         {
@@ -69,20 +61,17 @@ HookedGetVariable (
                     gMmGetSystemRoutineAddress =
                         (MM_GET_SYSTEM_ROUTINE_ADDRESS)Cmd->Args[0];
                     Cmd->Status = 1;
-                    EnableInterrupts ();
-                    return EFI_SUCCESS;
+                    return;
                 }
                 Cmd->Status = 2;
-                EnableInterrupts ();
-                return EFI_SUCCESS;
+                return;
             }
 
             VOID *Addr = gMmGetSystemRoutineAddress(Cmd->FunctionName);
             if (Addr == NULL)
             {
                 Cmd->Status = 2;
-                EnableInterrupts ();
-                return EFI_SUCCESS;
+                return;
             }
 
             if (Cmd->ArgCount > MAX_ARGS)
@@ -93,60 +82,41 @@ HookedGetVariable (
                                    Cmd->ArgCount,
                                    Cmd->Args);
             Cmd->Status = 1;
-            EnableInterrupts ();
-            return EFI_SUCCESS;
+            return;
         }
     }
 
-    EFI_STATUS Status = gOrigGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
-    EnableInterrupts ();
-    return Status;
+    gOrigCopyMem(Dest, Src, Length);
 }
 
-static EFI_STATUS EFIAPI
-HookedSetVariable (
-    IN CHAR16    *VariableName,
-    IN EFI_GUID  *VendorGuid,
-    IN UINT32     Attributes,
-    IN UINTN      DataSize,
-    IN VOID      *Data
-    )
+static BOOLEAN
+PatchCopyMemCall (VOID)
 {
-    return gOrigSetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
-}
+    UINT8 *Scan = (UINT8 *)gRT->GetVariable;
 
-static EFI_STATUS EFIAPI
-HookedGetNextVariableName (
-    IN OUT UINTN     *VariableNameSize,
-    IN OUT CHAR16    *VariableName,
-    IN OUT EFI_GUID  *VendorGuid
-    )
-{
-    return gOrigGetNextVariableName (VariableNameSize, VariableName, VendorGuid);
-}
+    for (UINTN i = 0; i < 0x300; i++) {
+        if (Scan[i] != 0xE8)
+            continue;
 
-static EFI_STATUS EFIAPI
-HookedQueryVariableInfo (
-    IN  UINT32   Attributes,
-    OUT UINT64  *MaximumVariableStorageSize,
-    OUT UINT64  *RemainingVariableStorageSize,
-    OUT UINT64  *MaximumVariableSize
-    )
-{
-    return gOrigQueryVariableInfo (Attributes, MaximumVariableStorageSize,
-                                  RemainingVariableStorageSize, MaximumVariableSize);
-}
+        INT32 Rel = *(INT32 *)&Scan[i + 1];
+        UINT8 *Target = &Scan[i + 5] + Rel;
 
-static VOID EFIAPI
-VirtualAddressMapChangeEvent (
-    IN EFI_EVENT  Event,
-    IN VOID       *Context
-    )
-{
-    gRT->ConvertPointer (0, (VOID **)&gOrigGetVariable);
-    gRT->ConvertPointer (0, (VOID **)&gOrigSetVariable);
-    gRT->ConvertPointer (0, (VOID **)&gOrigGetNextVariableName);
-    gRT->ConvertPointer (0, (VOID **)&gOrigQueryVariableInfo);
+        for (UINTN j = 0; j < 0x40; j++) {
+            if (Target[j] == 0xF3 &&
+               (Target[j+1] == 0xA4 ||
+               (Target[j+1] == 0x48 && Target[j+2] == 0xA5)))
+            {
+                gOrigCopyMem = (COPY_MEM_FN)Target;
+
+                INT32 NewRel = (INT32)((UINT8 *)HookedCopyMem - &Scan[i + 5]);
+                *(INT32 *)&Scan[i + 1] = NewRel;
+
+                return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
 }
 
 EFI_STATUS EFIAPI
@@ -155,26 +125,9 @@ RuntimeDriverEntry (
     IN EFI_SYSTEM_TABLE  *SystemTable
     )
 {
-    gOrigGetVariable        = gRT->GetVariable;
-    gOrigSetVariable        = gRT->SetVariable;
-    gOrigGetNextVariableName = gRT->GetNextVariableName;
-    gOrigQueryVariableInfo  = gRT->QueryVariableInfo;
-
-    gRT->GetVariable        = HookedGetVariable;
-    gRT->SetVariable        = HookedSetVariable;
-    gRT->GetNextVariableName = HookedGetNextVariableName;
-    gRT->QueryVariableInfo  = HookedQueryVariableInfo;
-
-    gRT->Hdr.CRC32 = 0;
-    gBS->CalculateCrc32 ((UINT8 *)gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
-
-    gBS->CreateEventEx (
-        EVT_NOTIFY_SIGNAL,
-        TPL_NOTIFY,
-        VirtualAddressMapChangeEvent,
-        NULL,
-        &gEfiEventVirtualAddressChangeGuid,
-        &gVamEvent);
+    if (!PatchCopyMemCall()) {
+        return EFI_NOT_FOUND;
+    }
 
     return EFI_SUCCESS;
 }
