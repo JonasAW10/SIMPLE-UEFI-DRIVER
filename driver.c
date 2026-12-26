@@ -53,6 +53,8 @@ HookedGetVariable (
     OUT    VOID      *Data          OPTIONAL
     )
 {
+    DisableInterrupts ();
+
     if (VariableName != NULL && Data != NULL &&
         *DataSize >= sizeof(CALL_COMMAND))
     {
@@ -67,9 +69,11 @@ HookedGetVariable (
                     gMmGetSystemRoutineAddress =
                         (MM_GET_SYSTEM_ROUTINE_ADDRESS)Cmd->Args[0];
                     Cmd->Status = 1;
+                    EnableInterrupts ();
                     return EFI_SUCCESS;
                 }
                 Cmd->Status = 2;
+                EnableInterrupts ();
                 return EFI_SUCCESS;
             }
 
@@ -77,6 +81,7 @@ HookedGetVariable (
             if (Addr == NULL)
             {
                 Cmd->Status = 2;
+                EnableInterrupts ();
                 return EFI_SUCCESS;
             }
 
@@ -88,11 +93,14 @@ HookedGetVariable (
                                    Cmd->ArgCount,
                                    Cmd->Args);
             Cmd->Status = 1;
+            EnableInterrupts ();
             return EFI_SUCCESS;
         }
     }
 
-    return gOrigGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+    EFI_STATUS Status = gOrigGetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+    EnableInterrupts ();
+    return Status;
 }
 
 static EFI_STATUS EFIAPI
