@@ -16,29 +16,8 @@ typedef struct {
     unsigned int    Status;
 } CALL_COMMAND;
 
-#define SystemModuleInformation 11
-
-typedef struct {
-    ULONG   Section;
-    PVOID   MappedBase;
-    PVOID   ImageBase;
-    ULONG   ImageSize;
-    ULONG   Flags;
-    USHORT  LoadOrderIndex;
-    USHORT  InitOrderIndex;
-    USHORT  LoadCount;
-    USHORT  OffsetToFileName;
-    CHAR    FullPathName[256];
-} MODULE_INFO;
-
-typedef struct {
-    ULONG       NumberOfModules;
-    MODULE_INFO Modules[1];
-} MODULE_LIST;
-
 extern NTSTATUS NTAPI RtlAdjustPrivilege(ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
-extern NTSTATUS NTAPI NtQuerySystemEnvironmentValueEx(PUNICODE_STRING, LPGUID, PVOID, PULONG, PULONG);
-extern NTSTATUS NTAPI NtQuerySystemInformation(ULONG, PVOID, ULONG, PULONG);
+extern NTSTATUS NTAPI NtSetSystemEnvironmentValueEx(PUNICODE_STRING, LPGUID, PVOID, ULONG, ULONG);
 
 static GUID DummyGuid = {
     0xDEADBEEF, 0x1234, 0x5678,
@@ -48,44 +27,7 @@ static GUID DummyGuid = {
 static void EnablePrivilege(void)
 {
     BOOLEAN was;
-    RtlAdjustPrivilege(10, TRUE, FALSE, &was);
     RtlAdjustPrivilege(22, TRUE, FALSE, &was);
-}
-
-static ULONG_PTR GetNtoskrnlBase(void)
-{
-    ULONG size = 0;
-    NTSTATUS st = NtQuerySystemInformation(SystemModuleInformation, NULL, 0, &size);
-    printf("[*] Size query: NTSTATUS=0x%08lX, size=%lu\n", (unsigned long)st, size);
-    if (!size) return 0;
-
-    MODULE_LIST *list = (MODULE_LIST *)malloc(size);
-    if (!list) return 0;
-
-    st = NtQuerySystemInformation(SystemModuleInformation, list, size, &size);
-    printf("[*] Data query: NTSTATUS=0x%08lX\n", (unsigned long)st);
-    if (st < 0) {
-        free(list);
-        return 0;
-    }
-
-    printf("[*] Modules: %lu, first: %s @ %p\n",
-        list->NumberOfModules,
-        list->Modules[0].FullPathName,
-        list->Modules[0].ImageBase);
-
-    ULONG_PTR base = (ULONG_PTR)list->Modules[0].ImageBase;
-    free(list);
-    return base;
-}
-
-static ULONG_PTR GetKernelExport(ULONG_PTR base, const char *name)
-{
-    HMODULE ntk = LoadLibraryExA("ntoskrnl.exe", NULL, DONT_RESOLVE_DLL_REFERENCES);
-    if (!ntk) return 0;
-    ULONG_PTR rva = (ULONG_PTR)GetProcAddress(ntk, name) - (ULONG_PTR)ntk;
-    FreeLibrary(ntk);
-    return base + rva;
 }
 
 static void SendCall(CALL_COMMAND *cmd)
@@ -96,35 +38,17 @@ static void SendCall(CALL_COMMAND *cmd)
     name.Length = 14;
     name.MaximumLength = 16;
 
-    ULONG len = sizeof(*cmd);
-    ULONG attr = 0;
-
-    NtQuerySystemEnvironmentValueEx(
-        &name, &DummyGuid, cmd, &len, &attr);
+    NtSetSystemEnvironmentValueEx(
+        &name, &DummyGuid, cmd, sizeof(*cmd), 7);
 }
 
 static int InitDriver(void)
 {
-    ULONG_PTR base = GetNtoskrnlBase();
-    if (!base) {
-        printf("[-] Failed to get ntoskrnl base\n");
-        return 0;
-    }
-
-    ULONG_PTR mmGet = GetKernelExport(base, "MmGetSystemRoutineAddress");
-    if (!mmGet) {
-        printf("[-] Failed to resolve MmGetSystemRoutineAddress\n");
-        return 0;
-    }
-
-    printf("[+] MmGetSystemRoutineAddress: %llx\n", (unsigned long long)mmGet);
-
     CALL_COMMAND cmd = {0};
     cmd.Magic = CMD_MAGIC;
     cmd.FunctionName[0] = L'!';
     cmd.FunctionName[1] = 0;
     cmd.ArgCount = 0;
-    cmd.Args[0] = mmGet;
     cmd.Status = 0;
 
     SendCall(&cmd);
@@ -162,7 +86,7 @@ int main(void)
         printf("[-] Driver init failed\n");
         return 1;
     }
-    printf("[+] Driver initialized\n\n");
+    printf("[+] Driver initialized (ntoskrnl found by EFI driver)\n\n");
 
     unsigned int status = 0;
     unsigned long long pid = CallKernel(L"PsGetCurrentProcessId", 0, NULL, &status);
