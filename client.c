@@ -80,7 +80,7 @@ static void SendCall(CALL_COMMAND *cmd)
 {
     UNICODE_STRING name;
     WCHAR buf[] = L"HookVar";
-    name.Buffer = buf;
+    name.Buffer = (PWSTR)buf;
     name.Length = 14;
     name.MaximumLength = 16;
 
